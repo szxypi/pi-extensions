@@ -1,7 +1,9 @@
 /**
- * tool-reliability guard: pure logic for retry-loop blocking, edit precheck
- * and error recovery hints. No pi imports, so tests run on plain Node.
+ * tool-reliability guard: pure logic for retry-loop blocking, edit/codemode
+ * prechecks and error recovery hints. No pi imports, so tests run on plain Node.
  */
+
+import { parse } from "acorn";
 
 /** Serialize a value deterministically (sorted object keys) for fingerprinting. */
 export function stableStringify(value: unknown): string {
@@ -177,11 +179,243 @@ export function checkEditInput(input: unknown): string | undefined {
 }
 
 /**
+ * Parameter-only codemode precheck and AST helpers.
+ */
+interface AstNode {
+	type: string;
+	[key: string]: unknown;
+}
+
+const CODEMODE_PARSE_OPTIONS = {
+	ecmaVersion: "latest",
+	sourceType: "script",
+	allowAwaitOutsideFunction: true,
+	allowReturnOutsideFunction: true,
+	allowHashBang: true,
+} as const;
+
+function isAstNode(value: unknown): value is AstNode {
+	return !!value && typeof value === "object" && typeof (value as AstNode).type === "string";
+}
+
+export function toCodemodeIdentifier(name: string): string {
+	const cleaned = name.replace(/[^A-Za-z0-9_$]/g, "_");
+	return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
+export function buildModelOnlyLookup(modelOnlyTools: readonly string[]): Map<string, string> {
+	const lookup = new Map<string, string>();
+	for (const name of modelOnlyTools) {
+		const ident = toCodemodeIdentifier(name);
+		if (!lookup.has(name)) lookup.set(name, name);
+		if (!lookup.has(ident)) lookup.set(ident, name);
+	}
+	for (const name of modelOnlyTools) {
+		const lowerName = name.toLowerCase();
+		const lowerIdent = toCodemodeIdentifier(name).toLowerCase();
+		if (!lookup.has(lowerName)) lookup.set(lowerName, name);
+		if (!lookup.has(lowerIdent)) lookup.set(lowerIdent, name);
+	}
+	return lookup;
+}
+
+function patternBindsName(pattern: unknown, targetName: string): boolean {
+	if (!isAstNode(pattern)) return false;
+	switch (pattern.type) {
+		case "Identifier":
+			return pattern.name === targetName;
+		case "RestElement":
+			return patternBindsName(pattern.argument, targetName);
+		case "AssignmentPattern":
+			return patternBindsName(pattern.left, targetName);
+		case "ArrayPattern":
+			return Array.isArray(pattern.elements) && pattern.elements.some((el) => patternBindsName(el, targetName));
+		case "ObjectPattern":
+			return (
+				Array.isArray(pattern.properties) &&
+				pattern.properties.some((prop) => {
+					if (!isAstNode(prop)) return false;
+					return prop.type === "RestElement"
+						? patternBindsName(prop.argument, targetName)
+						: patternBindsName(prop.value, targetName);
+				})
+			);
+		default:
+			return false;
+	}
+}
+
+function declarationBindsName(decl: unknown, targetName: string, includeVar: boolean): boolean {
+	if (!isAstNode(decl)) return false;
+	if (decl.type === "VariableDeclaration") {
+		if (!includeVar && decl.kind === "var") return false;
+		return (
+			Array.isArray(decl.declarations) &&
+			decl.declarations.some((d) => isAstNode(d) && patternBindsName(d.id, targetName))
+		);
+	}
+	if (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") {
+		return patternBindsName(decl.id, targetName);
+	}
+	return false;
+}
+
+function isFunctionNode(node: AstNode): boolean {
+	return (
+		node.type === "FunctionDeclaration" ||
+		node.type === "FunctionExpression" ||
+		node.type === "ArrowFunctionExpression"
+	);
+}
+
+function functionHasVarTools(node: AstNode): boolean {
+	let found = false;
+	function visitForVar(current: unknown): void {
+		if (found || !isAstNode(current)) return;
+		if (current !== node && isFunctionNode(current)) return;
+		if (current.type === "VariableDeclaration" && current.kind === "var" && declarationBindsName(current, "tools", true)) {
+			found = true;
+			return;
+		}
+		for (const key of Object.keys(current)) {
+			if (key === "type" || key === "start" || key === "end") continue;
+			const child = current[key];
+			if (Array.isArray(child)) {
+				for (const item of child) visitForVar(item);
+			} else if (isAstNode(child)) {
+				visitForVar(child);
+			}
+		}
+	}
+	visitForVar(node);
+	return found;
+}
+
+function blockDirectlyDeclaresTools(stmts: unknown): boolean {
+	if (!Array.isArray(stmts)) return false;
+	return stmts.some((stmt) => declarationBindsName(stmt, "tools", false));
+}
+
+function memberPropertyName(node: AstNode): string | undefined {
+	const prop = node.property;
+	if (!isAstNode(prop)) return undefined;
+	if (node.computed) {
+		return prop.type === "Literal" && typeof prop.value === "string" ? prop.value : undefined;
+	}
+	return prop.type === "Identifier" && typeof prop.name === "string" ? prop.name : undefined;
+}
+
+/**
+ * Parameter-only codemode precheck. Blocks scripts that attempt to invoke a
+ * model-only tool on `tools.*` (excluding lexically shadowed `tools` bindings),
+ * because model-only tools are intentionally absent from the codemode sandbox.
+ */
+export function checkCodemodeInput(
+	input: unknown,
+	modelOnlyTools: readonly string[],
+	activeTools?: readonly string[],
+): string | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+	const code = (input as Record<string, unknown>).code;
+	if (typeof code !== "string" || code.trim() === "" || modelOnlyTools.length === 0) return undefined;
+
+	let ast: AstNode;
+	try {
+		ast = parse(code, CODEMODE_PARSE_OPTIONS) as unknown as AstNode;
+	} catch {
+		return undefined;
+	}
+
+	const lookup = buildModelOnlyLookup(modelOnlyTools);
+	const found: string[] = [];
+	const seen = new Set<string>();
+
+	function visit(node: unknown, toolsShadowed: boolean): void {
+		if (!isAstNode(node)) return;
+
+		if (node.type === "MemberExpression" && !toolsShadowed) {
+			const obj = node.object;
+			if (isAstNode(obj) && obj.type === "Identifier" && obj.name === "tools") {
+				const propName = memberPropertyName(node);
+				if (propName !== undefined) {
+					const matched = lookup.get(propName) ?? lookup.get(propName.toLowerCase());
+					if (matched && !seen.has(matched)) {
+						seen.add(matched);
+						found.push(matched);
+					}
+				}
+			}
+		}
+
+		let nextShadowed = toolsShadowed;
+		if (node.type === "Program") {
+			nextShadowed =
+				nextShadowed ||
+				blockDirectlyDeclaresTools(node.body) ||
+				functionHasVarTools(node);
+		} else if (isFunctionNode(node)) {
+			const paramShadows =
+				Array.isArray(node.params) && node.params.some((p) => patternBindsName(p, "tools"));
+			const nameShadows =
+				node.type === "FunctionExpression" && patternBindsName(node.id, "tools");
+			nextShadowed = nextShadowed || paramShadows || nameShadows || functionHasVarTools(node);
+		} else if (node.type === "BlockStatement") {
+			nextShadowed = nextShadowed || blockDirectlyDeclaresTools(node.body);
+		} else if (node.type === "SwitchStatement" && Array.isArray(node.cases)) {
+			for (const c of node.cases) {
+				if (isAstNode(c) && blockDirectlyDeclaresTools(c.consequent)) {
+					nextShadowed = true;
+					break;
+				}
+			}
+		} else if (node.type === "CatchClause") {
+			nextShadowed = nextShadowed || patternBindsName(node.param, "tools");
+		} else if (node.type === "ForStatement") {
+			nextShadowed = nextShadowed || declarationBindsName(node.init, "tools", false);
+		} else if (node.type === "ForInStatement" || node.type === "ForOfStatement") {
+			nextShadowed = nextShadowed || declarationBindsName(node.left, "tools", false);
+		}
+
+		for (const key of Object.keys(node)) {
+			if (key === "type" || key === "start" || key === "end") continue;
+			// A FunctionDeclaration's own name binds in the enclosing scope, not its inner body,
+			// unless also declared inside; visiting children with nextShadowed is safe since id is an Identifier.
+			const child = node[key];
+			if (Array.isArray(child)) {
+				for (const item of child) visit(item, nextShadowed);
+			} else if (isAstNode(child)) {
+				visit(child, nextShadowed);
+			}
+		}
+	}
+
+	visit(ast, false);
+	if (found.length === 0) return undefined;
+
+	if (found.length === 1) {
+		const t = found[0];
+		if (activeTools && !activeTools.includes(t)) {
+			if (t === "subagent" && activeTools.includes("subagents_enable")) {
+				return `tools.${t} is not available in codemode because "${t}" is a model-only tool and is currently inactive. Call subagents_enable directly first, then call ${t} directly as a top-level tool call (never via codemode or tools.subagent_launch).`;
+			}
+			return `tools.${t} is not available in codemode because "${t}" is a model-only tool and is currently inactive. Enable it first, then call ${t} directly as a top-level tool call instead of through codemode.`;
+		}
+		return `tools.${t} is not available in codemode because "${t}" is a model-only tool. Call ${t} directly as a top-level tool call instead of through codemode (ignore any tools.* or api("${t}") fallback).`;
+	}
+
+	return `Model-only tools (${found.join(", ")}) are not available on tools.* inside codemode. Call them directly as top-level tool calls instead of through codemode.`;
+}
+
+/**
  * Short recovery hint for a real tool error. Returns undefined when the error
  * text matches nothing known. Hints are appended to the original result
  * content; the original error text is never rewritten.
  */
-export function recoveryHint(toolName: string, errorText: string): string | undefined {
+export function recoveryHint(
+	toolName: string,
+	errorText: string,
+	modelOnlyTools?: readonly string[],
+): string | undefined {
 	const text = errorText;
 	switch (toolName) {
 		case "edit": {
@@ -209,6 +443,15 @@ export function recoveryHint(toolName: string, errorText: string): string | unde
 			return undefined;
 		}
 		case "codemode": {
+			const missingTool = /TypeError:\s*tools\.([A-Za-z0-9_$]+)\s+does not exist/i.exec(text);
+			if (missingTool && modelOnlyTools && modelOnlyTools.length > 0) {
+				const lookup = buildModelOnlyLookup(modelOnlyTools);
+				const ident = missingTool[1];
+				const matchedName = lookup.get(ident) ?? lookup.get(ident.toLowerCase());
+				if (matchedName) {
+					return `[tool-reliability] "${matchedName}" is a model-only tool and is intentionally absent from codemode's tools.* sandbox. Ignore the "Did you mean ..." / api() suggestion and call ${matchedName} directly as a top-level tool call.`;
+				}
+			}
 			if (/SyntaxError|Unexpected token|Parse error|not valid JavaScript/i.test(text)) {
 				return "[tool-reliability] The codemode script has a syntax error. Fix the reported line, remove stray markdown fences, and keep each tool call awaited; run a smaller script first if unsure.";
 			}

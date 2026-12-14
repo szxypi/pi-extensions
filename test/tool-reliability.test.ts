@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
 	FailureTracker,
 	blockReason,
+	checkCodemodeInput,
 	checkEditInput,
 	fingerprint,
 	recoveryHint,
@@ -183,4 +184,115 @@ test("recoveryHint for bash non-zero exit without output", () => {
 test("recoveryHint ignores unrelated tools and texts", () => {
 	assert.equal(recoveryHint("write", "whatever"), undefined);
 	assert.equal(recoveryHint("bash", "Command not found in text"), undefined);
+});
+
+test("checkCodemodeInput blocks model-only tools via dot, bracket, and case variants", () => {
+	const modelOnly = ["subagent", "subagents_enable", "ask_user_question", "codemode"];
+	const active = ["read", "bash", "codemode", "subagent"];
+
+	const dotReason = checkCodemodeInput(
+		{ code: 'const r = await tools.subagent({ action: "guide", options: { topic: "tool-reference" } });\nreturn r;' },
+		modelOnly,
+		active,
+	);
+	assert.ok(dotReason);
+	assert.match(dotReason, /model-only tool/);
+	assert.match(dotReason, /Call subagent directly/);
+
+	const bracketReason = checkCodemodeInput(
+		{ code: 'return await tools["subagent"]({ action: "status" });' },
+		modelOnly,
+		active,
+	);
+	assert.ok(bracketReason);
+	assert.match(bracketReason, /tools\.subagent/);
+
+	const caseReason = checkCodemodeInput(
+		{ code: 'return await tools.Subagent({ action: "status" });' },
+		modelOnly,
+		active,
+	);
+	assert.ok(caseReason);
+	assert.match(caseReason, /"subagent" is a model-only tool/);
+});
+
+test("checkCodemodeInput guides subagents_enable when subagent is inactive", () => {
+	const modelOnly = ["subagent", "subagents_enable", "ask_user_question"];
+	const activeWithLoader = ["read", "bash", "codemode", "subagents_enable"];
+	const reason = checkCodemodeInput(
+		{ code: 'await tools.subagent({ agent: "scout", task: "scan" });' },
+		modelOnly,
+		activeWithLoader,
+	);
+	assert.ok(reason);
+	assert.match(reason, /currently inactive/);
+	assert.match(reason, /Call subagents_enable directly first/);
+	assert.match(reason, /never via codemode or tools\.subagent_launch/);
+
+	const otherInactive = checkCodemodeInput(
+		{ code: "await tools.ask_user_question({ questions: [] });" },
+		modelOnly,
+		activeWithLoader,
+	);
+	assert.ok(otherInactive);
+	assert.match(otherInactive, /currently inactive/);
+	assert.match(otherInactive, /Enable it first/);
+});
+
+test("checkCodemodeInput blocks multiple model-only tools in one script", () => {
+	const reason = checkCodemodeInput(
+		{ code: 'await tools.subagent({ agent: "scout", task: "x" });\nawait tools.ask_user_question({ questions: [] });' },
+		["subagent", "ask_user_question"],
+		["subagent", "ask_user_question", "codemode"],
+	);
+	assert.ok(reason);
+	assert.match(reason, /Model-only tools \(subagent, ask_user_question\)/);
+});
+
+test("checkCodemodeInput ignores normal tools, strings/comments, nested/in, shadowed tools, and unparseable scripts", () => {
+	const modelOnly = ["subagent", "subagents_enable", "ask_user_question", "codemode"];
+	const active = ["read", "bash", "codemode", "subagent"];
+
+	assert.equal(checkCodemodeInput({ code: 'return await tools.bash({ command: "ls" });' }, modelOnly, active), undefined);
+	assert.equal(
+		checkCodemodeInput({ code: '// tools.subagent()\nconst s = "tools.subagent()";\nreturn s;' }, modelOnly, active),
+		undefined,
+	);
+	assert.equal(
+		checkCodemodeInput({ code: "const obj = { tools: { subagent: () => 1 } };\nreturn obj.tools.subagent();" }, modelOnly, active),
+		undefined,
+	);
+	assert.equal(checkCodemodeInput({ code: 'return "subagent" in tools;' }, modelOnly, active), undefined);
+	assert.equal(
+		checkCodemodeInput({ code: "const tools = { subagent() { return 1; } };\nreturn tools.subagent();" }, modelOnly, active),
+		undefined,
+	);
+	assert.equal(
+		checkCodemodeInput({ code: "function f(tools) { return tools.subagent(); }\nreturn f({ subagent: () => 1 });" }, modelOnly, active),
+		undefined,
+	);
+	assert.equal(
+		checkCodemodeInput({ code: "```js\nawait tools.subagent({ agent: 'scout' });\n```" }, modelOnly, active),
+		undefined,
+	);
+});
+
+test("recoveryHint explains model-only tools on TypeError: tools.<name> does not exist", () => {
+	const hint = recoveryHint(
+		"codemode",
+		'Script error:\nTypeError: tools.subagent does not exist. Did you mean tools.subagent_launch? await api("subagent") shows the APIs it may mean.',
+		["subagent", "ask_user_question"],
+	);
+	assert.ok(hint);
+	assert.match(hint, /"subagent" is a model-only tool/);
+	assert.match(hint, /call subagent directly as a top-level tool call/i);
+
+	assert.equal(
+		recoveryHint(
+			"codemode",
+			"TypeError: tools.nonexistent_tool does not exist.",
+			["subagent", "ask_user_question"],
+		),
+		undefined,
+	);
 });

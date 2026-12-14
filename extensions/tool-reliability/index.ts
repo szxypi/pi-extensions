@@ -1,6 +1,6 @@
 /**
- * tool-reliability: stop repeated identical tool failures, precheck edit
- * arguments, and append recovery hints to tool errors.
+ * tool-reliability: stop repeated identical tool failures, precheck edit and
+ * codemode arguments, and append recovery hints to tool errors.
  *
  * - A tool call that fails twice in a row with the same fingerprint (tool name
  *   plus stable argument serialization; bash and powershell also include the
@@ -15,12 +15,16 @@
  *   oldText, oldText === newText, duplicate or overlapping oldText within one
  *   call. Runtime match failures stay with the native tool; the tool_result
  *   handler appends a short recovery hint to its error instead.
+ * - codemode precheck blocks unshadowed `tools.<model-only>` calls before
+ *   sandbox execution and appends a direct-call hint if a model-only tool still
+ *   triggers `tools.<name> does not exist`.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	FailureTracker,
 	blockReason,
+	checkCodemodeInput,
 	checkEditInput,
 	fingerprint,
 	recoveryHint,
@@ -29,6 +33,10 @@ import {
 
 function shellCwd(toolName: string, cwd: string): string | undefined {
 	return toolName === "bash" || toolName === "powershell" ? cwd : undefined;
+}
+
+function modelOnlyToolNames(pi: ExtensionAPI): string[] {
+	return pi.getAllTools().filter((tool) => tool.exposure === "model-only").map((tool) => tool.name);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -41,6 +49,12 @@ export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => {
 		if (event.toolName === "edit") {
 			const problem = checkEditInput(event.input);
+			if (problem) {
+				return { block: true, reason: `[tool-reliability] ${problem}` };
+			}
+		}
+		if (event.toolName === "codemode") {
+			const problem = checkCodemodeInput(event.input, modelOnlyToolNames(pi), pi.getActiveTools());
 			if (problem) {
 				return { block: true, reason: `[tool-reliability] ${problem}` };
 			}
@@ -63,7 +77,11 @@ export default function (pi: ExtensionAPI) {
 			.join("\n");
 		const fp = fingerprint(event.toolName, event.input, shellCwd(event.toolName, ctx.cwd));
 		tracker.recordFailure(fp, summarizeError(text));
-		const hint = recoveryHint(event.toolName, text);
+		const hint = recoveryHint(
+			event.toolName,
+			text,
+			event.toolName === "codemode" ? modelOnlyToolNames(pi) : undefined,
+		);
 		if (!hint) return undefined;
 		// Append a new content block so the original error text stays untouched.
 		return { content: [...event.content, { type: "text" as const, text: hint }] };

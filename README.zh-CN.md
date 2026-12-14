@@ -113,8 +113,8 @@ pi 的 `models.json` 没有从网关自动发现模型的选项。这个扩展�
 
 - 按指纹跟踪连续失败（工具名加参数的稳定序列化）。bash 和 powershell 的指纹还包含会话 cwd 和完整命令。同一指纹连续失败 2 次后，后续相同调用被阻断，模型收到换方法的提示，而不是第三份同样的错误。
 - 重置范围窄：一次成功只清自身的指纹。成功的 edit 或 write 会额外清 bash 和 powershell 的失败记录，因为代码可能已改变。其他工具的成功不会清空别人的记录。被本扩展阻断的调用不计入失败次数。
-- 在执行前预检 edit 参数：空 oldText、oldText 与 newText 相同、同一批 oldText 重复或互相包含，都会带具体修复说明被阻断。运行期的匹配失败（找不到、多处匹配）仍交给原生工具处理。
-- 给真实工具错误追加简短恢复提示，不改写原文：edit 不匹配 / 不唯一 / 空 oldText，read 和搜索工具的 ENOENT，codemode 语法错误，bash 无输出非零退出。
+- 在执行前预检 edit 和 codemode 参数：空 oldText、oldText 与 newText 相同、同一批 oldText 重复或互相包含，都会带具体修复说明被阻断；codemode 脚本里通过 `tools.*` 调用 `model-only` 工具（如 `tools.subagent`）也会被阻断并提示改用顶层直接调用。运行期的匹配失败（找不到、多处匹配）仍交给原生工具处理。
+- 给真实工具错误追加简短恢复提示，不改写原文：edit 不匹配 / 不唯一 / 空 oldText，read 和搜索工具的 ENOENT，codemode 语法错误与 `TypeError: tools.<model-only> does not exist`，bash 无输出非零退出。
 
 ### codemode-escapes codemode 转义保留
 
