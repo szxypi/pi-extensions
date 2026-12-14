@@ -129,6 +129,17 @@ pi 的 `models.json` 没有从网关自动发现模型的选项。这个扩展�
 
 `PI_CODEMODE_ESCAPES=0` 关闭本扩展。
 
+### pi-fast 批量读写与上下文瘦身
+
+为 pi 提供高吞吐的批量检索、纲要提取、切片读取、多文件原子编辑工具，以及运行期上下文瘦身守卫。
+
+- 注册 4 个工具：`batch_search`（单次并发执行最多 20 条 text/regex/symbol/glob/只读 `git` 查询）、`quick_outline`（批量提取最多 40 个文件的结构纲要或纯签名骨架）、`read_slices`（批量读取最多 30 个文件的指定行段）、`multi_edit`（跨文件原子精确替换，失配时附最近行号提示）。
+- 运行期守卫：拦截 `bash` 中无界递归 `grep -r` / `ls -R` / `find`；对 40 轮内未变化的重复 `read`（>1,500 字符）去重并在 `edit` / `write` / `multi_edit` 后自动失效；对超过 14,000 字符的直接 `bash` / `grep` / `find` 输出压缩首尾并把全文落盘到 `0600` 临时文件。
+- 跳过来自 `codemode` 的嵌套调用（`parentToolCallId`），避免剥离 `tools.bash()` 的 `structuredContent` 或截断 `tools.read()` 的文件内容。
+- `/fast-stats` 查看批量调用次数与节省的上下文大小。
+
+`PI_FAST=0` 关闭本扩展。
+
 ## 开发
 
 ```bash

@@ -131,6 +131,17 @@ In a JavaScript string, `\(`, `\.`, `\|` or `\d` is an identity escape: JavaScri
 
 `PI_CODEMODE_ESCAPES=0` turns the extension off.
 
+### pi-fast
+
+High-throughput batched search/outline/slice/edit tools and runtime context-hygiene guards for pi.
+
+- Registers four tools: `batch_search` (up to 20 parallel text, regex, symbol, glob, or read-only `git` queries), `quick_outline` (structure outlines or signatures-only skeletons for up to 40 files), `read_slices` (targeted line ranges across up to 30 files), and `multi_edit` (atomic multi-file exact-text hunks with nearest-line hints).
+- Runtime guards: blocks unbounded recursive `grep -r` / `ls -R` / `find` scans in `bash`, deduplicates repeated unchanged `read` calls (>1,500 chars within 40 turns, invalidated on `edit`, `write`, or `multi_edit`), and compacts direct `bash`/`grep`/`find` output over 14,000 chars while spilling the full text to a `0600` temp file.
+- Skips read deduplication and output compaction for nested `codemode` calls (`parentToolCallId`), keeping `tools.bash()`'s `structuredContent` and `tools.read()`'s full text intact inside scripts.
+- `/fast-stats` shows batch call counts and context bytes saved.
+
+`PI_FAST=0` turns the extension off.
+
 ## Develop
 
 ```bash
