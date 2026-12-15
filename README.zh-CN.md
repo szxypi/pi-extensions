@@ -140,6 +140,23 @@ pi 的 `models.json` 没有从网关自动发现模型的选项。这个扩展�
 
 `PI_FAST=0` 关闭本扩展。
 
+### stream-retry 上游断流自动重试
+
+当上游或网关在未返回 `finish_reason` 时提前断开流（例如 `upstream stream closed before any chunk carried finish_reason`），触发 pi 原生自动重试。
+
+- pi 内置的 `isRetryableAssistantError` 通过 `ended without` 识别自身的 `Stream ended without finish_reason`，但漏掉了换用其他措辞的上游错误，导致失败的半截 assistant 消息留在上下文中并中断代理循环。
+- 在 `message_end` 阶段，扩展匹配到未覆盖的提前断流错误后，保留原错误信息并追加 `[stream ended without completion]`，让 pi 按原生 `settings.retry` 配置执行退避重试、状态栏提示、Escape 取消和 `_omitRecoveryAttempt` 清理。
+- 安全排除：额度/计费/用量上限、上下文溢出以及明确的客户端/鉴权/策略错误（`400`/`401`/`403`/`404`/`413`/`422`、`invalid_request_error`、`content_filter`、`TOS_VIOLATION`）不会触发重试。
+- 适用边界：压缩（compaction）和分支摘要直接调用 `retryAssistantCall` 而不触发 `message_end`，因此本扩展作用于常规对话轮次与子代理轮次。
+
+配置文件 `~/.pi/agent/stream-retry.json`（可省略）：
+
+```json
+{ "enabled": true, "patterns": ["custom_gateway_drop"] }
+```
+
+设置 `PI_STREAM_RETRY=0` 关闭本扩展。
+
 ## 开发
 
 ```bash

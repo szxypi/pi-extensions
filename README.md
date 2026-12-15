@@ -142,6 +142,23 @@ High-throughput batched search/outline/slice/edit tools and runtime context-hygi
 
 `PI_FAST=0` turns the extension off.
 
+### stream-retry
+
+Triggers pi's built-in auto-retry when an upstream gateway closes the stream prematurely without `finish_reason` (for example `upstream stream closed before any chunk carried finish_reason`).
+
+- Pi's `isRetryableAssistantError` matches `ended without` for pi's own `Stream ended without finish_reason`, but misses differently worded upstream errors, leaving the failed assistant turn in place and halting the run.
+- On `message_end`, when an assistant error matches a premature stream-close pattern, this extension preserves the original error text and appends `[stream ended without completion]`. Pi then runs its normal exponential backoff (`settings.retry`), UI status indicator, Escape cancellation, and `_omitRecoveryAttempt` cleanup.
+- Excludes quota, billing, usage-limit, context-overflow, and deterministic client/auth/policy errors (`400`/`401`/`403`/`404`/`413`/`422`, `invalid_request_error`, `content_filter`, `TOS_VIOLATION`).
+- Scope note: compaction and branch-summary summarization call `retryAssistantCall` without firing `message_end`, so this extension covers normal agent turns and subagent turns.
+
+Config `~/.pi/agent/stream-retry.json` (optional):
+
+```json
+{ "enabled": true, "patterns": ["custom_gateway_drop"] }
+```
+
+`PI_STREAM_RETRY=0` turns the extension off.
+
 ## Develop
 
 ```bash
