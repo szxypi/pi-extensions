@@ -159,6 +159,15 @@ Config `~/.pi/agent/stream-retry.json` (optional):
 
 `PI_STREAM_RETRY=0` turns the extension off.
 
+### inline-slash
+
+Claude Code–style inline `/` command autocomplete after text. Typing `/` at the start of a prompt opens the command menu as usual. Typing `/` after text and whitespace does not open a popup or leak `/` root directory entries on `/` alone; typing one or more characters after `/`, or pressing `Tab`, suggests matching built-in commands, prompt templates, extension commands, and skills in-place.
+
+- Requires whitespace (or line start on multi-line input) before `/` and no second `/` inside the token, so file paths such as `/tmp/foo`, URLs, and attached slashes like `text/foo` stay file/text input.
+- Accepting an inline suggestion with `Enter` or `Tab` replaces only the `/<query>` token with `/<command> `, keeps surrounding text, and stays in the editor instead of submitting the prompt.
+- On submit, inline `/skill:<name>` and prompt template `/<name>` mentions outside code blocks are expanded into `<skill>` / `<prompt-template>` blocks appended below the prompt.
+- Set `PI_INLINE_SLASH=0` to disable (automatically skipped in `pi-subagents` child processes).
+
 ## Develop
 
 ```bash
